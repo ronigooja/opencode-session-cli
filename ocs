@@ -1,0 +1,224 @@
+#!/usr/bin/env node
+// ocs: talk to other OpenCode sessions through `opencode api`.
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
+const run = promisify(execFile);
+
+const USAGE = `ocs - send messages between OpenCode sessions (wraps \`opencode api\`)
+
+USAGE
+  ocs ls     [--search TEXT] [--directory DIR] [--limit N]
+  ocs send   <session-id> <text|-> [options]
+  ocs notify <session-id> <text|-> [options]
+  ocs read   <session-id> [--limit N]
+  ocs inbox  <session-id>
+  ocs wait   <session-id>
+
+COMMANDS
+  ls      List sessions, newest first (default 20). Tab-separated columns:
+          id, updated time (UTC), last outcome, directory, title.
+          --search matches the title (case-insensitive; % and _ act as wildcards);
+          --directory is an exact absolute path.
+  send    Send a user message to another session and start its agent.
+          Use it to ask the target to do work or answer a question.
+  notify  Send a synthetic message: the target model reads it as input that the user
+          did not type (status update, event). Use it for FYI-style messages.
+  read    Print the last N message records (default 6; includes idle/event records) of a
+          session as text, oldest first. Tool calls appear as "[tool NAME]"; records without
+          text (e.g. idle) show their outcome or remaining fields as compact JSON.
+  inbox   Print JSON of items sent to a session but not yet delivered to its agent.
+  wait    Block until the session's agent stops running, then print "idle".
+          Returns at once if already idle. Uses an experimental API.
+
+SEND / NOTIFY OPTIONS
+  --queue          Deliver after the target finishes its current work, one item at a time.
+                   Default is steer: delivered before the target's next model call, even mid-work.
+  --no-resume      Put the message in the target's inbox without starting its agent;
+                   it is delivered the next time that session runs.
+  --wait           After sending, block until the target is idle and the message has been
+                   delivered, then print the last assistant text reply that came after it.
+                   Without it, ocs returns once the message is queued. Ignored with --no-resume.
+                   If other messages reach the target meanwhile, the reply may belong to them.
+  --no-from        Do not prepend the sender header (see below).
+  --description T  notify only: short label shown in the transcript instead of the full text.
+  <text> may be "-" to read the message from stdin (whitespace is preserved).
+  Several text words are joined with spaces. Use "--" before text that starts with "--".
+  Options accept --name VALUE or --name=VALUE; unknown options are an error.
+
+SENDER HEADER
+  When $OPENCODE_SESSION_ID is set (inside an OpenCode session), the text is prefixed with
+  "[from OpenCode session <your-id>; reply with: ocs send <your-id> "<text>"]"
+  so the receiver knows who sent it and how to answer. Disable with --no-from.
+
+OUTPUT AND EXIT CODES
+  send/notify print the created message as JSON; with --wait the target's reply follows.
+  Exit 0 on success, 1 on API or opencode errors (message on stderr), 2 on bad usage,
+  3 when --wait finished but the message was never delivered or cannot be found
+  (for example the target has a staged revert and will not run).
+
+EXAMPLES
+  ocs ls --search billing
+  ocs send ses_abc123 "Run the unit tests and report failures" --wait
+  ocs notify ses_abc123 "Deploy finished" --description "deploy" --queue
+  echo "long prompt" | ocs send ses_abc123 - --no-resume
+  ocs read ses_abc123 --limit 10
+
+NOTES
+  - A session cannot be addressed by title; get its id from \`ocs ls\`.
+  - Delivery is one-way. The receiver replies by running ocs itself.
+  - Requires the \`opencode\` CLI on PATH and a running OpenCode background service.`;
+
+async function api(method, path, body, query = {}) {
+  const { sessionID, ...rest } = query;
+  const qs = new URLSearchParams(Object.entries(rest).filter(([, v]) => v != null).map(([k, v]) => [k, String(v)])).toString();
+  const args = ["api", method, path.replace("{sessionID}", encodeURIComponent(sessionID ?? "")) + (qs ? `?${qs}` : "")];
+  if (body) args.push("--data", JSON.stringify(body));
+  const { stdout } = await run("opencode", args, { maxBuffer: 64 * 1024 * 1024 });
+  return stdout.trim() ? JSON.parse(stdout) : null;
+}
+
+const FLAGS = {
+  ls: { search: "v", directory: "v", limit: "v" },
+  send: { queue: "b", "no-resume": "b", wait: "b", "no-from": "b" },
+  notify: { queue: "b", "no-resume": "b", wait: "b", "no-from": "b", description: "v" },
+  read: { limit: "v" },
+  inbox: {},
+  wait: {},
+};
+
+function usageError(msg) {
+  console.error(`ocs: ${msg}\n\nRun "ocs --help" for usage.`);
+  process.exit(2);
+}
+
+function parse(cmd, argv) {
+  const spec = FLAGS[cmd];
+  const flags = {}, pos = [];
+  let literal = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (literal || !a.startsWith("--") || a === "-") { pos.push(a); continue; }
+    if (a === "--") { literal = true; continue; }
+    const eq = a.indexOf("=");
+    const k = a.slice(2, eq < 0 ? undefined : eq);
+    const kind = spec[k];
+    if (!kind) usageError(`${cmd}: unknown option --${k}`);
+    if (kind === "b") {
+      if (eq >= 0) usageError(`${cmd}: option --${k} takes no value`);
+      flags[k] = true;
+    } else if (eq >= 0) flags[k] = a.slice(eq + 1);
+    else {
+      const v = argv[++i];
+      if (v === undefined || (v.startsWith("--") && v.length > 2)) usageError(`${cmd}: option --${k} needs a value (use --${k}=VALUE if it starts with --)`);
+      flags[k] = v;
+    }
+  }
+  return { flags, pos };
+}
+
+function limitOf(v, dflt) {
+  if (v === undefined) return dflt;
+  if (!/^[1-9][0-9]*$/.test(v)) usageError(`--limit must be a positive integer, got "${v}"`);
+  return Number(v);
+}
+
+async function readText(t) {
+  if (t !== "-") return t;
+  process.stdin.setEncoding("utf8");
+  let s = "";
+  for await (const c of process.stdin) s += c;
+  return s;
+}
+
+const textOf = (m) =>
+  (m.content || [])
+    .map((c) => (c.type === "text" ? c.text : c.type === "tool" ? `[tool ${c.name}]` : ""))
+    .filter(Boolean)
+    .join("\n");
+
+function bodyOf(m) {
+  const t = textOf(m);
+  if (t) return t;
+  for (const k of ["text", "output", "summary", "outcome"]) if (typeof m[k] === "string" && m[k]) return m[k];
+  if (m.payload?.text) return m.payload.text;
+  const { id, time, type, ...rest } = m;
+  const j = JSON.stringify(rest);
+  return j === "{}" ? "" : j.length > 500 ? `${j.slice(0, 500)}...` : j;
+}
+
+async function lastMessages(id, limit) {
+  const r = await api("get", "/api/session/{sessionID}/message", null, { sessionID: id, limit, order: "desc" });
+  return r.data || [];
+}
+
+function printMessages(newestFirst) {
+  for (const m of newestFirst.slice().reverse()) console.log(`--- ${m.type} ${m.id}\n${bodyOf(m)}`);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitForItem(id, itemId) {
+  for (let i = 0; i < 5; i++) {
+    await api("post", "/api/experimental/session/{sessionID}/wait", null, { sessionID: id });
+    const inbox = await api("get", "/api/session/{sessionID}/inbox", null, { sessionID: id });
+    if (!(inbox.data || []).some((x) => x.id === itemId)) return true;
+    await sleep(1000);
+  }
+  return false;
+}
+
+async function replyAfter(id, itemId) {
+  const msgs = await lastMessages(id, 100);
+  const idx = msgs.findIndex((m) => m.id === itemId);
+  if (idx < 0) return null;
+  const replies = msgs.slice(0, idx).reverse().filter((m) => m.type === "assistant").map(textOf).filter(Boolean);
+  return replies.length ? replies[replies.length - 1] : "";
+}
+
+async function deliver(kind, id, rawText, flags) {
+  let text = await readText(rawText);
+  const me = process.env.OPENCODE_SESSION_ID;
+  if (me && !flags["no-from"]) text = `[from OpenCode session ${me}; reply with: ocs send ${me} "<text>"]\n${text}`;
+  const body = { text };
+  if (flags.queue) body.delivery = "queue";
+  if (flags["no-resume"]) body.resume = false;
+  if (kind === "synthetic" && flags.description) body.description = flags.description;
+  const r = await api("post", `/api/session/{sessionID}/${kind}`, body, { sessionID: id });
+  console.log(JSON.stringify(r));
+  if (!flags.wait) return;
+  if (flags["no-resume"]) { console.error("ocs: --wait ignored because --no-resume does not start the agent"); return; }
+  const itemId = r?.data?.id;
+  if (!(await waitForItem(id, itemId))) {
+    console.error(`ocs: item ${itemId} is still undelivered in the inbox (the session may not be able to run, e.g. staged revert)`);
+    process.exit(3);
+  }
+  const reply = await replyAfter(id, itemId);
+  if (reply === null) { console.error(`ocs: item ${itemId} not found in the latest 100 messages`); process.exit(3); }
+  if (reply === "") console.error("ocs: no assistant text reply found after the message");
+  else console.log(reply);
+}
+
+async function main() {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h" || rest.includes("--help") || rest.includes("-h")) { console.log(USAGE); return; }
+  if (!FLAGS[cmd]) usageError(`unknown command "${cmd}"`);
+  const { flags, pos } = parse(cmd, rest);
+  const need = (n) => { if (pos.length < n) usageError(`${cmd}: missing arguments`); };
+  switch (cmd) {
+    case "ls": {
+      const r = await api("get", "/api/session", null, { search: flags.search, directory: flags.directory, limit: limitOf(flags.limit, 20) });
+      for (const s of r.data) {
+        const t = new Date(s.time.updated).toISOString().slice(0, 16).replace("T", " ");
+        console.log([s.id, t, s.outcome ?? "-", s.location?.directory ?? "", s.title].join("\t"));
+      }
+      break;
+    }
+    case "send": need(2); await deliver("prompt", pos[0], pos.slice(1).join(" "), flags); break;
+    case "notify": need(2); await deliver("synthetic", pos[0], pos.slice(1).join(" "), flags); break;
+    case "read": need(1); printMessages(await lastMessages(pos[0], limitOf(flags.limit, 6))); break;
+    case "inbox": need(1); console.log(JSON.stringify(await api("get", "/api/session/{sessionID}/inbox", null, { sessionID: pos[0] }), null, 2)); break;
+    case "wait": need(1); await api("post", "/api/experimental/session/{sessionID}/wait", null, { sessionID: pos[0] }); console.log("idle"); break;
+  }
+}
+
+main().catch((e) => { console.error(e.stderr || e.message); process.exit(1); });
