@@ -26,6 +26,12 @@ check "-- literal text in inbox" "$("$OCS" inbox "$T" | grep -c -- '--literal')"
 printf '  a "b"\n\n' | "$OCS" send "$T" - --no-resume --no-from >/dev/null
 check "stdin whitespace kept" "$("$OCS" inbox "$T" | grep -c '"  a \\"b\\"\\n\\n"')" "1"
 
+HDR=$(OPENCODE_SESSION_ID=ses_fake123 "$OCS" send "$T" "header probe" --no-resume)
+check "header text added" "$(echo "$HDR" | grep -c 'not from the user.*header probe')" "1"
+check "metadata stored" "$(echo "$HDR" | grep -c '"metadata":{"via":"ocs","from":"ses_fake123"}')" "1"
+NOHDR=$(OPENCODE_SESSION_ID=ses_fake123 "$OCS" send "$T" "bare probe" --no-resume --no-from)
+check "--no-from drops header, keeps metadata" "$(echo "$NOHDR" | grep -c '"text":"bare probe","metadata":{"via":"ocs","from":"ses_fake123"}')" "1"
+
 "$OCS" ls --limti 1 >/dev/null 2>&1; check "unknown option exits 2" "$?" "2"
 "$OCS" ls --limit 0 >/dev/null 2>&1; check "bad limit exits 2" "$?" "2"
 "$OCS" send "$T" hi --description >/dev/null 2>&1; check "missing value exits 2" "$?" "2"

@@ -18,6 +18,7 @@ Requires `node` and the `opencode` CLI (developed against v2.5.1) with its backg
 - `opencode api` does not substitute `{sessionID}` in paths and ignores `--param` for query parameters. `ocs` builds the final URL itself.
 - `wait` is an experimental endpoint and may change without notice.
 - `--wait` waits for idle, then checks the item left the inbox, then prints the last assistant text after the item. Exit code 3 means the item was never delivered (for example, the target has a staged revert).
+- Sender header: `send` creates a `user` item, which the receiving model treats as user input. `ocs` therefore prefixes every message with a plain-text header saying it comes from another session and was not approved by the user, and stores `metadata {via, from}` (not shown to the model). `--no-from` drops only the header.
 - Message list shapes: delivered user/synthetic messages carry top-level `text`; the POST response and inbox items use `payload.text`.
 
 ## Test
